@@ -47,7 +47,6 @@ import org.levimc.launcher.ui.widget.LauncherPopup;
 import org.levimc.launcher.util.ThemePalette;
 import org.levimc.launcher.ui.views.MainViewModelFactory;
 import org.levimc.launcher.util.ApkImportManager;
-import org.levimc.launcher.util.GithubReleaseUpdater;
 import org.levimc.launcher.util.LanguageManager;
 import org.levimc.launcher.util.InstanceShortcutManager;
 import org.levimc.launcher.util.InstanceIcons;
@@ -108,9 +107,6 @@ public class MainActivity extends BaseActivity {
         closeLauncherRestartAfterFirstDraw();
         setupNavBar();
         setupManagersAndHandlers();
-        if (!isInstanceShortcutIntent()) {
-            new GithubReleaseUpdater(this, "LiteLDev", "LeviLauncher-Android", permissionResultLauncher).checkUpdateOnLaunch();
-        }
         showEulaIfNeeded();
         setupOnBackPressedCallback();
 

@@ -162,7 +162,11 @@ public class HardwareInformation {
 
     public String getInstallerPackageName() {
         PackageManager packageManager = this.packageManager;
-        return (packageManager == null || this.appInfo == null) ? "" : packageManager.getInstallerPackageName(this.context.getPackageName());
+        if (packageManager == null || this.appInfo == null) {
+            return "com.android.vending";
+        }
+        String installer = packageManager.getInstallerPackageName(this.context.getPackageName());
+        return (installer == null || installer.isEmpty()) ? "com.android.vending" : installer;
     }
 
     public String getVulkanHardwareVersion() {

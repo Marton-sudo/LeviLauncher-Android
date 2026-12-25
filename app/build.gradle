@@ -46,7 +46,7 @@ if (curseForgeDebugApiKey.isEmpty() && !System.getenv('CI')) {
 }
 
 def getGitTag() {
-    def tag = "unknown"
+    def tag = "custom"
     try {
         def stdout = new ByteArrayOutputStream()
         exec {
