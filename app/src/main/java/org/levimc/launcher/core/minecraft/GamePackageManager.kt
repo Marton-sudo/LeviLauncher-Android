@@ -64,21 +64,31 @@ class GamePackageManager private constructor(
 
     init {
         report("GamePackageManager init started")
-        val packageName = detectGamePackage() ?: throw IllegalStateException("Minecraft not found")
-        report("Detected Minecraft package: $packageName")
-        packageContext = context.createPackageContext(
-            packageName,
-            Context.CONTEXT_IGNORE_SECURITY
-        )
-        
         if (version != null && !version.isInstalled) {
+            val installedPackage = detectGamePackage()
+            packageContext = if (installedPackage != null) {
+                report("Detected Minecraft package: $installedPackage")
+                context.createPackageContext(
+                    installedPackage,
+                    Context.CONTEXT_IGNORE_SECURITY
+                )
+            } else {
+                report("Running imported APK without installed Minecraft package")
+                context
+            }
             applicationInfo = MinecraftLauncher(context).createFakeApplicationInfo(version, MinecraftLauncher.MC_PACKAGE_NAME)
             nativeLibDir = applicationInfo.nativeLibraryDir
         } else {
+            val packageName = detectGamePackage() ?: throw IllegalStateException("Minecraft not found")
+            report("Detected Minecraft package: $packageName")
+            packageContext = context.createPackageContext(
+                packageName,
+                Context.CONTEXT_IGNORE_SECURITY
+            )
             applicationInfo = packageContext.applicationInfo
             nativeLibDir = resolveNativeLibDir()
         }
-        
+
         extractLibraries()
         report("Creating AssetManager")
         assetManager = createAssetManager()

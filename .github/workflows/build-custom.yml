@@ -1,0 +1,406 @@
+name: Build Custom APK
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "APK build variant (debug = debug-signed, release = auto-signed release)"
+        required: true
+        default: "debug"
+        type: choice
+        options:
+          - debug
+          - release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK, Build Tools, CMake, and NDK
+        run: |
+          set -euo pipefail
+          (set +o pipefail; yes | sdkmanager --licenses >/dev/null)
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;28.2.13676358"
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-custom-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
+          restore-keys: |
+            gradle-custom-${{ runner.os }}-
+
+      - name: Prepare Discord SDK stub AAR (if real AAR is absent)
+        run: |
+          set -euo pipefail
+          if [ -f "app/libs/discord_partner_sdk.aar" ]; then
+            echo "USE_DISCORD_STUB=false" >> "$GITHUB_ENV"
+            echo "Using existing app/libs/discord_partner_sdk.aar"
+            exit 0
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          NDK_BIN="$SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ANDROID_JAR="$SDK_ROOT/platforms/android-36/android.jar"
+          STUB_DIR="$RUNNER_TEMP/discord-sdk-stub"
+
+          rm -rf "$STUB_DIR"
+          mkdir -p "$STUB_DIR/src/com/discord/socialsdk" \
+                   "$STUB_DIR/classes" \
+                   "$STUB_DIR/aar/jni/arm64-v8a" \
+                   app/libs
+
+          python3 - "$NDK_BIN/llvm-readelf" "$STUB_DIR/discord_stub.c" "$STUB_DIR/expected_syms.txt" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          readelf, out_c, out_syms = sys.argv[1], sys.argv[2], sys.argv[3]
+          gxcore = "app/src/main/jniLibs/arm64-v8a/libgxcore.so"
+          raw = subprocess.check_output([readelf, "--dyn-syms", "-W", gxcore], text=True)
+
+          syms = set()
+          for line in raw.splitlines():
+              parts = line.split()
+              if len(parts) >= 8 and parts[6] == "UND":
+                  name = parts[7].split("@")[0]
+                  if name.startswith("Discord_") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                      syms.add(name)
+
+          if not syms:
+              raise SystemExit("Failed to extract Discord_* symbols from libgxcore.so")
+
+          sorted_syms = sorted(syms)
+          with open(out_syms, "w", encoding="utf-8") as f:
+              for s in sorted_syms:
+                  f.write(s + "\n")
+
+          header = r'''#include <pthread.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          typedef struct {
+              size_t size;
+              size_t align;
+              union {
+                  uintptr_t index;
+                  void *address;
+              } object;
+              void *value;
+          } emutls_control_t;
+
+          typedef struct {
+              size_t capacity;
+              void **slots;
+          } emutls_array_t;
+
+          static pthread_mutex_t g_emutls_mutex = PTHREAD_MUTEX_INITIALIZER;
+          static pthread_once_t g_emutls_once = PTHREAD_ONCE_INIT;
+          static pthread_key_t g_emutls_key;
+          static uintptr_t g_emutls_next_index = 0;
+
+          static void emutls_destroy_array(void *ptr) {
+              emutls_array_t *arr = (emutls_array_t *)ptr;
+              if (!arr) return;
+              if (arr->slots) {
+                  for (size_t i = 0; i < arr->capacity; ++i) {
+                      free(arr->slots[i]);
+                  }
+                  free(arr->slots);
+              }
+              free(arr);
+          }
+
+          static void emutls_init_key(void) {
+              pthread_key_create(&g_emutls_key, emutls_destroy_array);
+          }
+
+          static uintptr_t emutls_get_index(emutls_control_t *ctrl) {
+              uintptr_t idx = __atomic_load_n(&ctrl->object.index, __ATOMIC_ACQUIRE);
+              if (idx != 0) return idx;
+              pthread_mutex_lock(&g_emutls_mutex);
+              idx = ctrl->object.index;
+              if (idx == 0) {
+                  idx = ++g_emutls_next_index;
+                  __atomic_store_n(&ctrl->object.index, idx, __ATOMIC_RELEASE);
+              }
+              pthread_mutex_unlock(&g_emutls_mutex);
+              return idx;
+          }
+
+          __attribute__((visibility("default")))
+          void *__emutls_get_address(void *control_ptr) {
+              emutls_control_t *ctrl = (emutls_control_t *)control_ptr;
+              if (!ctrl) return NULL;
+              pthread_once(&g_emutls_once, emutls_init_key);
+
+              uintptr_t idx = emutls_get_index(ctrl);
+              emutls_array_t *arr = (emutls_array_t *)pthread_getspecific(g_emutls_key);
+              if (!arr) {
+                  arr = (emutls_array_t *)calloc(1, sizeof(emutls_array_t));
+                  if (!arr) return NULL;
+                  pthread_setspecific(g_emutls_key, arr);
+              }
+              if (idx > arr->capacity) {
+                  size_t new_cap = arr->capacity ? arr->capacity : 16;
+                  while (new_cap < idx) new_cap *= 2;
+                  void **new_slots = (void **)realloc(arr->slots, new_cap * sizeof(void *));
+                  if (!new_slots) return NULL;
+                  memset(new_slots + arr->capacity, 0, (new_cap - arr->capacity) * sizeof(void *));
+                  arr->slots = new_slots;
+                  arr->capacity = new_cap;
+              }
+              void *obj = arr->slots[idx - 1];
+              if (!obj) {
+                  size_t align = ctrl->align;
+                  if (align < sizeof(void *)) align = sizeof(void *);
+                  if ((align & (align - 1)) != 0) {
+                      size_t p = sizeof(void *);
+                      while (p < align) p <<= 1;
+                      align = p;
+                  }
+                  size_t size = ctrl->size ? ctrl->size : 1;
+                  if (posix_memalign(&obj, align, size) != 0) return NULL;
+                  if (ctrl->value) {
+                      memcpy(obj, ctrl->value, ctrl->size);
+                  } else {
+                      memset(obj, 0, size);
+                  }
+                  arr->slots[idx - 1] = obj;
+              }
+              return obj;
+          }
+          '''
+
+          with open(out_c, "w", encoding="utf-8") as f:
+              f.write(header.lstrip() + "\n\n")
+              for sym in sorted_syms:
+                  f.write(f'__attribute__((visibility("default"))) intptr_t {sym}(void) {{ return 0; }}\n')
+
+          print(f"Generated {len(sorted_syms)} Discord stub symbols + __emutls_get_address")
+          PY
+
+          "$NDK_BIN/aarch64-linux-android28-clang" \
+            -shared -fPIC -O2 \
+            -Wl,-soname,libdiscord_partner_sdk.so \
+            -Wl,-z,max-page-size=16384 \
+            -o "$STUB_DIR/aar/jni/arm64-v8a/libdiscord_partner_sdk.so" \
+            "$STUB_DIR/discord_stub.c"
+
+          python3 - "$NDK_BIN/llvm-readelf" "$STUB_DIR/aar/jni/arm64-v8a/libdiscord_partner_sdk.so" "$STUB_DIR/expected_syms.txt" <<'PY'
+          import subprocess
+          import sys
+
+          readelf, so_path, expected_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          raw = subprocess.check_output([readelf, "--dyn-syms", "-W", so_path], text=True)
+          exported = set()
+          for line in raw.splitlines():
+              parts = line.split()
+              if len(parts) >= 8 and parts[4] == "GLOBAL" and parts[5] == "DEFAULT" and parts[6] != "UND":
+                  exported.add(parts[7].split("@")[0])
+
+          with open(expected_path, encoding="utf-8") as f:
+              required = [line.strip() for line in f if line.strip()]
+          required.append("__emutls_get_address")
+
+          missing = [s for s in required if s not in exported]
+          if missing:
+              raise SystemExit(f"Missing exported symbols in stub libdiscord_partner_sdk.so: {missing[:10]}")
+          print(f"Verified all {len(required)} exported symbols in stub libdiscord_partner_sdk.so")
+          PY
+
+          cat > "$STUB_DIR/src/com/discord/socialsdk/DiscordSocialSdkInit.java" <<'JAVA'
+          package com.discord.socialsdk;
+
+          import android.app.Activity;
+
+          public final class DiscordSocialSdkInit {
+              private DiscordSocialSdkInit() {}
+
+              public static void setEngineActivity(Activity activity) {
+              }
+          }
+          JAVA
+
+          javac -source 17 -target 17 \
+            -cp "$ANDROID_JAR" \
+            -d "$STUB_DIR/classes" \
+            "$STUB_DIR/src/com/discord/socialsdk/DiscordSocialSdkInit.java"
+
+          jar cf "$STUB_DIR/aar/classes.jar" -C "$STUB_DIR/classes" .
+
+          cat > "$STUB_DIR/aar/AndroidManifest.xml" <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.discord.socialsdk" />
+          XML
+
+          python3 - "$STUB_DIR/aar" "app/libs/discord_partner_sdk.aar" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          src_dir, out_aar = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out_aar, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for root, _, files in os.walk(src_dir):
+                  for name in sorted(files):
+                      full = os.path.join(root, name)
+                      rel = os.path.relpath(full, src_dir).replace(os.sep, "/")
+                      zf.write(full, rel)
+          print(f"Created stub AAR: {out_aar}")
+          PY
+
+          echo "USE_DISCORD_STUB=true" >> "$GITHUB_ENV"
+
+      - name: Prepare google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p app
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+            python3 -m json.tool app/google-services.json >/dev/null
+            echo "DISABLE_CRASHLYTICS_UPLOAD=false" >> "$GITHUB_ENV"
+          else
+            cat > app/google-services.json <<'JSON'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "levi-custom-placeholder",
+              "storage_bucket": "levi-custom-placeholder.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                  "android_client_info": {
+                    "package_name": "org.levimc.launcher"
+                  }
+                },
+                "oauth_client": [],
+                "api_key": [
+                  {
+                    "current_key": "AIzaSyCIOnlyPlaceholderKey"
+                  }
+                ],
+                "services": {
+                  "appinvite_service": {
+                    "other_platform_oauth_client": []
+                  }
+                }
+              }
+            ],
+            "configuration_version": "1"
+          }
+          JSON
+            echo "DISABLE_CRASHLYTICS_UPLOAD=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build installable arm64-v8a APK
+        env:
+          INPUT_BUILD_TYPE: ${{ github.event.inputs.build_type || 'debug' }}
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+          BUILD_TYPE="${INPUT_BUILD_TYPE:-debug}"
+          echo "BUILD_TYPE=$BUILD_TYPE" >> "$GITHUB_ENV"
+
+          chmod +x ./gradlew
+
+          GRADLE_ARGS=(--no-daemon)
+          if [ "${USE_DISCORD_STUB:-false}" = "true" ]; then
+            GRADLE_ARGS+=(-Pdiscord.application_id=0)
+          fi
+          if [ "${DISABLE_CRASHLYTICS_UPLOAD:-true}" = "true" ]; then
+            GRADLE_ARGS+=(-Plevi.disableCrashlyticsUpload=true)
+          fi
+
+          mkdir -p dist
+
+          if [ "$BUILD_TYPE" = "release" ]; then
+            ./gradlew :app:assembleRelease "${GRADLE_ARGS[@]}"
+
+            UNSIGNED_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*-unsigned.apk' | head -n 1)"
+            if [ -z "$UNSIGNED_APK" ]; then
+              UNSIGNED_APK="$(find app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+            fi
+            if [ -z "$UNSIGNED_APK" ]; then
+              echo "::error::No release APK produced"
+              exit 1
+            fi
+
+            KEYSTORE="$RUNNER_TEMP/levi-custom-release.jks"
+            ALIGNED_APK="$RUNNER_TEMP/levi-custom-aligned.apk"
+            OUT_APK="dist/LeviLauncher-custom-arm64-v8a-release-signed.apk"
+
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias levi-custom \
+              -storepass android \
+              -keypass android \
+              -dname "CN=LeviCustom, OU=Personal, O=Custom, L=NA, ST=NA, C=US"
+
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE" \
+              --ks-key-alias levi-custom \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+          else
+            ./gradlew :app:assembleDebug "${GRADLE_ARGS[@]}"
+
+            DEBUG_APK="$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)"
+            if [ -z "$DEBUG_APK" ]; then
+              echo "::error::No debug APK produced"
+              exit 1
+            fi
+
+            OUT_APK="dist/LeviLauncher-custom-arm64-v8a-debug.apk"
+            cp "$DEBUG_APK" "$OUT_APK"
+          fi
+
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+          echo "--- Native libraries packaged in $OUT_APK ---"
+          python3 -m zipfile -l "$OUT_APK" | grep 'lib/' || true
+          ls -lh "$OUT_APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeviLauncher-custom-arm64-v8a-${{ env.BUILD_TYPE }}
+          path: dist/*.apk
+          if-no-files-found: error
